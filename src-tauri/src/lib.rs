@@ -5145,7 +5145,7 @@ fn provider_install_url(provider: &str, lang: &str) -> &'static str {
 }
 
 #[tauri::command]
-fn open_provider_install_page(
+async fn open_provider_install_page(
     app: AppHandle,
     state: State<'_, AppStateHandle>,
     provider: String,

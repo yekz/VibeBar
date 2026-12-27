@@ -64,6 +64,55 @@ pub fn marker_path() -> PathBuf {
     storage::app_data_dir().join("geminiweb-session.json")
 }
 
+pub fn webview_profile_dir() -> PathBuf {
+    storage::app_data_dir().join("geminiweb-webview")
+}
+
+fn normalize_webview_proxy_url(raw: &str) -> Option<url::Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = raw
+        .strip_prefix("socks5h://")
+        .or_else(|| raw.strip_prefix("SOCKS5H://"))
+        .or_else(|| raw.strip_prefix("socks://"))
+        .or_else(|| raw.strip_prefix("SOCKS://"))
+    {
+        format!("socks5://{rest}")
+    } else if let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("HTTPS://"))
+    {
+        format!("http://{rest}")
+    } else if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("http://{raw}")
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    match parsed.scheme() {
+        "http" | "socks5" if parsed.host_str().is_some() => Some(parsed),
+        _ => None,
+    }
+}
+
+fn resolve_custom_webview_proxy_url() -> Option<url::Url> {
+    let settings = storage::load_settings();
+    if settings.update_proxy_mode.trim() != "custom" {
+        return None;
+    }
+    normalize_webview_proxy_url(settings.update_custom_proxy.as_deref()?)
+}
+
+struct EphemeralWindowGuard(tauri::WebviewWindow);
+
+impl Drop for EphemeralWindowGuard {
+    fn drop(&mut self) {
+        let _ = self.0.destroy();
+    }
+}
+
 fn query_id_cache_path() -> PathBuf {
     storage::app_data_dir().join("geminiweb-query-id.txt")
 }
@@ -417,83 +466,102 @@ fn run_single_ephemeral_query(
     let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("gemini-ephemeral-{seq}");
     let script = build_ephemeral_fetch_script(query_id);
-    let (tx, rx) = mpsc::sync_channel::<Result<JsCallbackPayload, String>>(1);
-    let fired = Arc::new(AtomicBool::new(false));
-
     let robots_url: url::Url = ROBOTS_URL
         .parse()
         .map_err(|e| format!("Invalid URL: {e}"))?;
 
-    let tx_nav = tx.clone();
-    let script_for_load = script;
-    let fired_for_load = fired;
     let app_for_build = app.clone();
     let label_for_build = label.clone();
 
-    let (build_tx, build_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-    let _ = app.run_on_main_thread(move || {
-        let res = WebviewWindowBuilder::new(
-            &app_for_build,
-            &label_for_build,
-            WebviewUrl::External(robots_url),
-        )
-        .title("VibeBar Gemini Probe")
-        .inner_size(320.0, 240.0)
-        .visible(false)
-        .focused(false)
-        .skip_taskbar(true)
-        .decorations(false)
-        .on_navigation(move |url| {
-            if url.host_str() == Some(CALLBACK_HOST) {
-                let decoded = url
-                    .query_pairs()
-                    .find(|(k, _)| k == "p")
-                    .map(|(_, v)| v.into_owned());
-                if let Some(json_str) = decoded {
-                    let parsed = serde_json::from_str::<JsCallbackPayload>(&json_str)
-                        .map_err(|e| format!("Malformed Gemini callback JSON: {e}"));
-                    let _ = tx_nav.try_send(parsed);
-                } else {
-                    let _ = tx_nav.try_send(Err("Empty Gemini callback payload".to_owned()));
-                }
-                return false;
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<JsCallbackPayload, String>>(1);
+
+    std::thread::Builder::new()
+        .name(label)
+        .spawn(move || {
+            let (tx, rx) = mpsc::sync_channel::<Result<JsCallbackPayload, String>>(1);
+            let (load_tx, load_rx) = mpsc::sync_channel::<()>(1);
+            let fired = Arc::new(AtomicBool::new(false));
+
+            let mut builder = WebviewWindowBuilder::new(
+                &app_for_build,
+                &label_for_build,
+                WebviewUrl::External(robots_url),
+            )
+            .data_directory(webview_profile_dir())
+            .title("VibeBar Gemini Probe")
+            .inner_size(320.0, 240.0)
+            .visible(false)
+            .focused(false)
+            .focusable(false)
+            .skip_taskbar(true)
+            .decorations(false);
+
+            if let Some(proxy) = resolve_custom_webview_proxy_url() {
+                builder = builder.proxy_url(proxy);
             }
-            true
-        })
-        .on_page_load(move |win, payload| {
-            if payload.event() == PageLoadEvent::Finished
-                && !fired_for_load.swap(true, Ordering::SeqCst)
+
+            let tx_nav = tx;
+            let fired_for_load = fired;
+            let win = match builder
+                .on_navigation(move |url| {
+                    if url.host_str() == Some(CALLBACK_HOST) {
+                        let decoded = url
+                            .query_pairs()
+                            .find(|(k, _)| k == "p")
+                            .map(|(_, v)| v.into_owned());
+                        if let Some(json_str) = decoded {
+                            let parsed = serde_json::from_str::<JsCallbackPayload>(&json_str)
+                                .map_err(|e| format!("Malformed Gemini callback JSON: {e}"));
+                            let _ = tx_nav.try_send(parsed);
+                        } else {
+                            let _ = tx_nav.try_send(Err("Empty Gemini callback payload".to_owned()));
+                        }
+                        return false;
+                    }
+                    true
+                })
+                .on_page_load(move |_win, payload| {
+                    if payload.event() == PageLoadEvent::Finished
+                        && !fired_for_load.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = load_tx.try_send(());
+                    }
+                })
+                .build()
             {
-                let _ = win.eval(script_for_load.clone());
+                Ok(win) => win,
+                Err(e) => {
+                    let _ = done_tx.try_send(Err(format!("Failed to create ephemeral WebView: {e}")));
+                    return;
+                }
+            };
+
+            // Guarantee immediate destruction of the ephemeral WebView process (0 MB idle).
+            let guard = EphemeralWindowGuard(win);
+
+            if load_rx.recv_timeout(Duration::from_secs(12)).is_err() {
+                let _ = done_tx.try_send(Err("Timed out loading Gemini origin".to_owned()));
+                return;
             }
+
+            if let Err(e) = guard.0.eval(&script) {
+                let _ = done_tx.try_send(Err(format!("Failed to execute Gemini quota script: {e}")));
+                return;
+            }
+
+            let outcome = rx
+                .recv_timeout(timeout)
+                .map_err(|_| "Timed out querying Gemini usage limits".to_owned())
+                .and_then(|r| r);
+            drop(guard);
+            let _ = done_tx.try_send(outcome);
         })
-        .build()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to create ephemeral WebView: {e}"));
-        let _ = build_tx.try_send(res);
-    });
+        .map_err(|e| format!("Failed to spawn ephemeral Gemini thread: {e}"))?;
 
-    match build_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err("Timed out initializing ephemeral WebView".to_owned()),
-    }
-
-    let outcome = rx
-        .recv_timeout(timeout)
+    done_rx
+        .recv_timeout(timeout + Duration::from_secs(15))
         .map_err(|_| "Timed out querying Gemini usage limits".to_owned())
-        .and_then(|r| r);
-
-    // Guarantee immediate destruction of the ephemeral WebView process (0 MB idle).
-    let app_for_destroy = app.clone();
-    let label_for_destroy = label;
-    let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_for_destroy.get_webview_window(&label_for_destroy) {
-            let _ = win.destroy();
-        }
-    });
-
-    outcome
+        .and_then(|r| r)
 }
 
 pub fn fetch_live_quota(app: &AppHandle, timeout: Duration) -> Result<QuotaSnapshot, String> {
@@ -546,6 +614,7 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     if let Some(existing) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
+        let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
@@ -557,30 +626,69 @@ where
     let app_clone = app.clone();
     let on_closed = Arc::new(on_closed);
 
-    app.run_on_main_thread(move || {
-        if let Ok(win) = WebviewWindowBuilder::new(
-            &app_clone,
-            LOGIN_WINDOW_LABEL,
-            WebviewUrl::External(login_url),
-        )
-        .title("Sign in to Google Gemini (Close window after Usage limits appear)")
-        .inner_size(960.0, 700.0)
-        .center()
-        .resizable(true)
-        .decorations(true)
-        .visible(true)
-        .focused(true)
-        .build()
-        {
-            let cb = on_closed.clone();
-            win.on_window_event(move |ev| {
-                if matches!(ev, tauri::WindowEvent::Destroyed) {
-                    cb();
+    std::thread::Builder::new()
+        .name("gemini-web-login".to_owned())
+        .spawn(move || {
+            let saw_google_auth = Arc::new(AtomicBool::new(false));
+            let auto_synced = Arc::new(AtomicBool::new(false));
+            let saw_for_nav = saw_google_auth.clone();
+            let saw_for_load = saw_google_auth;
+            let auto_synced_for_load = auto_synced;
+            let cb_for_load = on_closed.clone();
+            let cb_for_close = on_closed;
+
+            let mut builder = WebviewWindowBuilder::new(
+                &app_clone,
+                LOGIN_WINDOW_LABEL,
+                WebviewUrl::External(login_url),
+            )
+            .data_directory(webview_profile_dir())
+            .title("Sign in to Google Gemini — Close window after Usage limits appear")
+            .inner_size(980.0, 720.0)
+            .center()
+            .resizable(true)
+            .decorations(true)
+            .visible(true)
+            .focused(true)
+            .on_navigation(move |url| {
+                if url
+                    .host_str()
+                    .is_some_and(|h| h == "accounts.google.com" || h.ends_with(".accounts.google.com"))
+                {
+                    saw_for_nav.store(true, Ordering::SeqCst);
+                }
+                true
+            })
+            .on_page_load(move |_win, payload| {
+                if payload.event() == PageLoadEvent::Finished
+                    && payload.url().host_str() == Some("gemini.google.com")
+                    && payload.url().path().starts_with("/usage")
+                    && saw_for_load.load(Ordering::SeqCst)
+                    && !auto_synced_for_load.swap(true, Ordering::SeqCst)
+                {
+                    let cb = cb_for_load.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        cb();
+                    });
                 }
             });
-        }
-    })
-    .map_err(|e| e.to_string())
+
+            if let Some(proxy) = resolve_custom_webview_proxy_url() {
+                builder = builder.proxy_url(proxy);
+            }
+
+            if let Ok(win) = builder.build() {
+                win.on_window_event(move |ev| {
+                    if matches!(ev, tauri::WindowEvent::Destroyed) {
+                        cb_for_close();
+                    }
+                });
+            }
+        })
+        .map_err(|e| format!("Failed to spawn Gemini login thread: {e}"))?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -631,5 +739,18 @@ mod tests {
         assert_eq!(wk.remaining_percent, 97.0);
         assert_eq!(wk.used_percent, 3.0);
         assert_eq!(wk.resets_in.as_deref(), Some("2d 6h"));
+    }
+
+    #[test]
+    fn normalizes_custom_webview_proxy_urls() {
+        assert_eq!(
+            normalize_webview_proxy_url("127.0.0.1:7897").map(|u| u.to_string()),
+            Some("http://127.0.0.1:7897/".to_owned())
+        );
+        assert_eq!(
+            normalize_webview_proxy_url("socks5h://127.0.0.1:1080").map(|u| u.to_string()),
+            Some("socks5://127.0.0.1:1080".to_owned())
+        );
+        assert_eq!(normalize_webview_proxy_url("   "), None);
     }
 }
