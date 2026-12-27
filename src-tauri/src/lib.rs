@@ -8,6 +8,7 @@ mod commandcode_quota;
 mod desktop_usage;
 mod doubaowork_quota;
 mod dsh_quota;
+mod geminiweb_quota;
 mod grok_quota;
 mod hover_preview;
 mod kimi_quota;
@@ -55,8 +56,8 @@ use std::time::{Duration, Instant};
 use storage::{
     AppSettings, CachedHeatmapUsage, ALL_PROVIDERS, PROVIDER_ANTIGRAVITY, PROVIDER_CLAUDE,
     PROVIDER_CODEBUDDY, PROVIDER_CODEX, PROVIDER_COMMANDCODE, PROVIDER_DOUBAOWORK, PROVIDER_DSH,
-    PROVIDER_GROK, PROVIDER_KIMI, PROVIDER_MINIMAX, PROVIDER_OPENCODE, PROVIDER_QODER,
-    PROVIDER_TRAE, PROVIDER_WORKBUDDY,
+    PROVIDER_GEMINIWEB, PROVIDER_GROK, PROVIDER_KIMI, PROVIDER_MINIMAX, PROVIDER_OPENCODE,
+    PROVIDER_QODER, PROVIDER_TRAE, PROVIDER_WORKBUDDY,
 };
 use tauri::image::Image;
 #[cfg(target_os = "macos")]
@@ -500,6 +501,7 @@ fn detect_provider_path(provider: &str, settings: &AppSettings) -> Option<String
         PROVIDER_WORKBUDDY | PROVIDER_DOUBAOWORK => {
             desktop_usage::Roots::from_env().detected_path(provider)
         }
+        PROVIDER_GEMINIWEB => geminiweb_quota::detected_marker_path(),
         PROVIDER_OPENCODE => opencode_quota::detect_provider_path(settings.custom_opencode_path.as_deref()),
         _ => None,
     };
@@ -568,6 +570,7 @@ fn provider_display_name(provider: &str) -> &'static str {
         PROVIDER_COMMANDCODE => "Command Code",
         PROVIDER_WORKBUDDY => "WorkBuddy",
         PROVIDER_DOUBAOWORK => "Doubao Work",
+        PROVIDER_GEMINIWEB => "Gemini App",
         PROVIDER_DSH => "DeepSeek Harness",
         PROVIDER_OPENCODE => "OpenCode",
         _ => "Antigravity",
@@ -2794,6 +2797,7 @@ impl Drop for RefreshingResetGuard {
 }
 
 fn fetch_provider_quota_once(
+    app: &AppHandle,
     provider_id: &str,
     custom_path: Option<&str>,
     timeout: Duration,
@@ -2811,6 +2815,7 @@ fn fetch_provider_quota_once(
         PROVIDER_WORKBUDDY | PROVIDER_DOUBAOWORK => {
             desktop_usage::Roots::from_env().snapshot(provider_id)
         }
+        PROVIDER_GEMINIWEB => geminiweb_quota::fetch_live_quota(app, timeout),
         PROVIDER_DSH => dsh_quota::fetch_dsh_quota(custom_path, timeout),
         PROVIDER_OPENCODE => opencode_quota::fetch_opencode_quota(custom_path, timeout),
         _ => pty_quota::fetch_live_quota(custom_path, timeout),
@@ -2828,7 +2833,7 @@ fn provider_custom_path<'a>(settings: &'a AppSettings, provider_id: &str) -> Opt
         PROVIDER_QODER => settings.custom_qoder_path.as_deref(),
         PROVIDER_TRAE => settings.custom_trae_path.as_deref(),
         PROVIDER_COMMANDCODE => settings.custom_commandcode_path.as_deref(),
-        PROVIDER_WORKBUDDY | PROVIDER_DOUBAOWORK => None,
+        PROVIDER_WORKBUDDY | PROVIDER_DOUBAOWORK | PROVIDER_GEMINIWEB => None,
         PROVIDER_DSH => settings.custom_dsh_path.as_deref(),
         PROVIDER_OPENCODE => settings.custom_opencode_path.as_deref(),
         _ => settings.custom_agy_path.as_deref(),
@@ -2982,7 +2987,7 @@ fn trigger_refresh_provider(
         let res = if is_networked_provider(provider_id) {
             let initial_plan = cli_proxy::resolve_cli_proxy_plan();
             let first = cli_proxy::with_proxy_plan_override(initial_plan.clone(), || {
-                fetch_provider_quota_once(provider_id, custom_path.as_deref(), timeout)
+                fetch_provider_quota_once(&app, provider_id, custom_path.as_deref(), timeout)
             });
             match first {
                 Ok(snap) => Ok(snap),
@@ -2993,6 +2998,7 @@ fn trigger_refresh_provider(
                         let retry_timeout = timeout.min(Duration::from_secs(18));
                         match cli_proxy::with_proxy_plan_override(fallback_plan, || {
                             fetch_provider_quota_once(
+                                &app,
                                 provider_id,
                                 custom_path.as_deref(),
                                 retry_timeout,
@@ -3008,7 +3014,7 @@ fn trigger_refresh_provider(
                 Err(err) => Err(err),
             }
         } else {
-            fetch_provider_quota_once(provider_id, custom_path.as_deref(), timeout)
+            fetch_provider_quota_once(&app, provider_id, custom_path.as_deref(), timeout)
         };
 
         // Finish recording before publishing this snapshot, even when another
@@ -5140,10 +5146,24 @@ fn provider_install_url(provider: &str, lang: &str) -> &'static str {
 
 #[tauri::command]
 fn open_provider_install_page(
+    app: AppHandle,
     state: State<'_, AppStateHandle>,
     provider: String,
     lang: Option<String>,
 ) -> Result<(), String> {
+    if storage::normalize_provider(&provider) == PROVIDER_GEMINIWEB {
+        let app_cb = app.clone();
+        let state_cb = state.inner().clone();
+        emit_state(&app, &state);
+        return geminiweb_quota::open_login_window(&app, move || {
+            trigger_refresh_provider(
+                app_cb.clone(),
+                state_cb.clone(),
+                PROVIDER_GEMINIWEB,
+                RefreshOrigin::Manual,
+            );
+        });
+    }
     let effective_lang = lang
         .as_deref()
         .map(str::trim)
