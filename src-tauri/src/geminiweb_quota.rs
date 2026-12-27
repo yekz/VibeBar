@@ -387,7 +387,7 @@ pub fn normalize_tier_label(raw: &str) -> Option<String> {
         return None;
     }
     let upper = t.to_ascii_uppercase();
-    let pretty = if upper.contains("ULTRA") || upper == "TIER2" {
+    let pretty = if upper.contains("ULTRA") || upper.contains("NEON") || upper == "TIER2" {
         "AI Ultra"
     } else if upper.contains("PRO") || upper == "TIER1" {
         "AI Pro"
@@ -403,7 +403,7 @@ fn build_snapshot_from_payload(
     payload: JsCallbackPayload,
     now: DateTime<Utc>,
 ) -> Result<QuotaSnapshot, String> {
-    let make_window = |pool_type: &str, role: &str, mins: u32| -> Option<QuotaWindow> {
+    let make_window = |pool_type: &str, mins: u32| -> Option<QuotaWindow> {
         let p = payload.pools.iter().find(|x| x.pool_type == pool_type)?;
         let frac = p.percentage_used?;
         if !frac.is_finite() || frac < 0.0 {
@@ -418,7 +418,7 @@ fn build_snapshot_from_payload(
             .map(|(short, st)| (Some(short), st))
             .unwrap_or_else(|| (None, "Active".to_owned()));
         Some(QuotaWindow {
-            window_role: Some(role.to_owned()),
+            window_role: None,
             window_minutes: Some(mins),
             remaining_percent: (rem * 10.0).round() / 10.0,
             used_percent: (used * 10.0).round() / 10.0,
@@ -427,8 +427,8 @@ fn build_snapshot_from_payload(
         })
     };
 
-    let five_hour = make_window("GXU_FIVE_HOURLY", "five_hour", 300);
-    let weekly = make_window("GXU_WEEKLY", "weekly", 10_080);
+    let five_hour = make_window("GXU_FIVE_HOURLY", 300);
+    let weekly = make_window("GXU_WEEKLY", 10_080);
 
     if five_hour.is_none() && weekly.is_none() {
         return Err("Google account reported no Gemini usage limit pools.".to_owned());
@@ -731,14 +731,19 @@ mod tests {
         assert_eq!(snap.groups.len(), 1);
         let g = &snap.groups[0];
         let fh = g.five_hour.as_ref().unwrap();
+        assert!(fh.window_role.is_none());
+        assert_eq!(fh.window_minutes, Some(300));
         assert_eq!(fh.remaining_percent, 45.0);
         assert_eq!(fh.used_percent, 55.0);
         assert_eq!(fh.resets_in.as_deref(), Some("2h 30m"));
 
         let wk = g.weekly.as_ref().unwrap();
+        assert!(wk.window_role.is_none());
+        assert_eq!(wk.window_minutes, Some(10_080));
         assert_eq!(wk.remaining_percent, 97.0);
         assert_eq!(wk.used_percent, 3.0);
         assert_eq!(wk.resets_in.as_deref(), Some("2d 6h"));
+        assert_eq!(normalize_tier_label("TIER_NEON").as_deref(), Some("AI Ultra"));
     }
 
     #[test]
